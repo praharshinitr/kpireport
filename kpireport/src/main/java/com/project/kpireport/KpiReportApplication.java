@@ -7,7 +7,9 @@ import org.springframework.cloud.openfeign.EnableFeignClients;
 @SpringBootApplication
 @EnableFeignClients
 public class KpiReportApplication {
+
 	public static void main(String[] args) {
 		SpringApplication.run(KpiReportApplication.class, args);
 	}
+
 }
