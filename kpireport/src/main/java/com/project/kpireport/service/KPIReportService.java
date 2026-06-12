@@ -1,10 +1,11 @@
 package com.project.kpireport.service;
 
+import com.project.kpireport.client.AuditLogClient;
+import com.project.kpireport.client.InventoryClient;
+import com.project.kpireport.client.NotificationClient;
+import com.project.kpireport.client.SaleClient;
 import com.project.kpireport.db.KPIReportRepository;
-// import com.project.kpireport.db.SaleRepository;
-// import com.project.kpireport.db.InventoryRepository;
-import com.project.kpireport.dto.KPIReportRequestDTO;
-import com.project.kpireport.dto.KPIReportResponseDTO;
+import com.project.kpireport.dto.*;
 import com.project.kpireport.exception.ResourceNotFoundException;
 import com.project.kpireport.model.KPIReport;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,48 +24,96 @@ public class KPIReportService {
     @Autowired
     private KPIReportRepository kpiReportRepository;
 
-    // Commented until SaleRepository is connected
-    // @Autowired
-    // private SaleRepository saleRepository;
+    @Autowired
+    private SaleClient saleClient;
 
-    // Commented until InventoryRepository is connected
-    // @Autowired
-    // private InventoryRepository inventoryRepository;
+    @Autowired
+    private InventoryClient inventoryClient;
 
-    // KPI Thresholds
+    @Autowired
+    private AuditLogClient auditLogClient;
+
+    @Autowired
+    private NotificationClient notificationClient;
+
     private static final double SHRINKAGE_THRESHOLD = 5.0;
     private static final double MIN_STOCK_TURNOVER  = 2.0;
     private static final double MIN_SALES_GROWTH    = 0.0;
 
-    // ── SAVE — computes KPIs from real data ───────────────────────────────────
+    // ── AUDIT HELPER ──────────────────────────────────────────────────────────
+    private void sendAudit(String action) {
+        try {
+            auditLogClient.log(new AuditLogRequestDTO(
+                    1L, action, "kpi-service"
+            ));
+        } catch (Exception e) {
+            System.err.println("[AuditLog] Failed: " + e.getMessage());
+        }
+    }
+
+    // ── NOTIFICATION HELPER ───────────────────────────────────────────────────
+    private void sendNotification(String scope, String reason) {
+        try {
+            notificationClient.send(new NotificationRequestDTO(
+                    1L,
+                    "KPI Alert for scope: " + scope + " | " + reason,
+                    "KPI"
+            ));
+        } catch (Exception e) {
+            System.err.println("[Notification] Failed: " + e.getMessage());
+        }
+    }
+
+    // ── SAVE ──────────────────────────────────────────────────────────────────
     public KPIReportResponseDTO saveReport(KPIReportRequestDTO dto) {
 
-        // Step 1 — Query Sale table twice for both periods
-        // Double currentSales  = saleRepository.getSalesInPeriod(dto.getCurrentStart(), dto.getCurrentEnd());
-        // Double previousSales = saleRepository.getSalesInPeriod(dto.getPreviousStart(), dto.getPreviousEnd());
-
-        // Step 2 — Compute Sales Growth
-        // Double salesGrowth = (previousSales != null && previousSales > 0)
-        //         ? ((currentSales - previousSales) / previousSales) * 100
-        //         : 0.0;
-
-        // Step 3 — Compute Stock Turnover
-        // Double avgInventory  = inventoryRepository.getAverageInventory();
-        // Double stockTurnover = (avgInventory != null && avgInventory > 0)
-        //         ? currentSales / avgInventory
-        //         : 0.0;
-
-        // Step 4 — Compute Shrinkage Rate
-        // Double recorded      = inventoryRepository.getRecordedInventory();
-        // Double actual        = inventoryRepository.getActualInventory();
-        // Double shrinkageRate = (recorded != null && recorded > 0 && recorded > actual)
-        //         ? ((recorded - actual) / recorded) * 100
-        //         : 0.0;
-
-        // For now, placeholder values
         Double stockTurnover = 0.0;
         Double salesGrowth   = 0.0;
         Double shrinkageRate = 0.0;
+
+        try {
+            List<SaleDTO> currentSales = saleClient.getSalesByDateRange(
+                    dto.getCurrentStart(), dto.getCurrentEnd());
+            List<SaleDTO> previousSales = saleClient.getSalesByDateRange(
+                    dto.getPreviousStart(), dto.getPreviousEnd());
+
+            double currentTotal = currentSales.stream()
+                    .filter(s -> "COMPLETED".equalsIgnoreCase(s.getStatus()))
+                    .mapToDouble(s -> s.getAmount() != null ? s.getAmount() : 0.0)
+                    .sum();
+
+            double previousTotal = previousSales.stream()
+                    .filter(s -> "COMPLETED".equalsIgnoreCase(s.getStatus()))
+                    .mapToDouble(s -> s.getAmount() != null ? s.getAmount() : 0.0)
+                    .sum();
+
+            salesGrowth = (previousTotal > 0)
+                    ? round(((currentTotal - previousTotal) / previousTotal) * 100)
+                    : 0.0;
+
+            List<InventoryDTO> inventoryList = inventoryClient.getAllInventory();
+
+            double totalQuantity = inventoryList.stream()
+                    .filter(i -> "ACTIVE".equalsIgnoreCase(i.getStatus()))
+                    .mapToDouble(i -> i.getQuantityOnHand() != null ? i.getQuantityOnHand() : 0)
+                    .sum();
+
+            double totalSafetyStock = inventoryList.stream()
+                    .filter(i -> "ACTIVE".equalsIgnoreCase(i.getStatus()))
+                    .mapToDouble(i -> i.getSafetyStock() != null ? i.getSafetyStock() : 0)
+                    .sum();
+
+            stockTurnover = (totalQuantity > 0)
+                    ? round(currentTotal / totalQuantity)
+                    : 0.0;
+
+            shrinkageRate = (totalSafetyStock > 0 && totalSafetyStock > totalQuantity)
+                    ? round(((totalSafetyStock - totalQuantity) / totalSafetyStock) * 100)
+                    : 0.0;
+
+        } catch (Exception e) {
+            System.err.println("[KPI] Failed to fetch from Sale/Inventory: " + e.getMessage());
+        }
 
         String metrics = String.format(
                 "Stock Turnover: %.2f | Sales Growth: %.1f%% | Shrinkage: %.1f%%",
@@ -83,62 +132,27 @@ public class KPIReportService {
         report.setPreviousStart(dto.getPreviousStart());
         report.setPreviousEnd(dto.getPreviousEnd());
 
-        return mapToDTO(kpiReportRepository.save(report));
-    }
+        KPIReportResponseDTO result = mapToDTO(kpiReportRepository.save(report));
 
-    // ── GET BY ID ─────────────────────────────────────────────────────────────
-    public KPIReportResponseDTO getById(Long id) {
-        KPIReport report = kpiReportRepository.findById(id)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "KPI report not found with ID: " + id));
-        return mapToDTO(report);
-    }
+        sendAudit("INSERT | Scope: " + dto.getScope()
+                + " | StockTurnover: " + stockTurnover
+                + " | SalesGrowth: " + salesGrowth
+                + " | Shrinkage: " + shrinkageRate);
 
-    // ── GET ALL ───────────────────────────────────────────────────────────────
-    public List<KPIReportResponseDTO> getAllReports() {
-        return kpiReportRepository.findAll()
-                .stream()
-                .map(this::mapToDTO)
-                .collect(Collectors.toList());
-    }
+        // notify if any threshold breached
+        StringBuilder alertReasons = new StringBuilder();
+        if (shrinkageRate > SHRINKAGE_THRESHOLD)
+            alertReasons.append("Shrinkage ").append(shrinkageRate).append("% exceeds limit. ");
+        if (salesGrowth < MIN_SALES_GROWTH)
+            alertReasons.append("Sales growth negative (").append(salesGrowth).append("%). ");
+        if (stockTurnover < MIN_STOCK_TURNOVER)
+            alertReasons.append("Stock turnover ").append(stockTurnover).append(" below minimum. ");
 
-    // ── GET LATEST BY SCOPE ───────────────────────────────────────────────────
-    public KPIReportResponseDTO getLatestByScope(String scope) {
-        KPIReport report = kpiReportRepository
-                .findFirstByScopeOrderByGeneratedDateDesc(scope);
-        if (report == null) {
-            throw new ResourceNotFoundException(
-                    "No KPI report found for scope: " + scope);
+        if (alertReasons.length() > 0) {
+            sendNotification(dto.getScope(), alertReasons.toString().trim());
         }
-        return mapToDTO(report);
-    }
 
-    // ── GET TREND DATA ────────────────────────────────────────────────────────
-    public List<KPIReportResponseDTO> getTrendData(String scope, int lastXDays) {
-        LocalDate startDate = LocalDate.now().minusDays(lastXDays);
-        return kpiReportRepository
-                .findByScopeAndGeneratedDateAfter(scope, startDate)
-                .stream()
-                .map(this::mapToDTO)
-                .collect(Collectors.toList());
-    }
-
-    // ── GET BY DATE RANGE ─────────────────────────────────────────────────────
-    public List<KPIReportResponseDTO> getByDateRange(LocalDate start, LocalDate end) {
-        return kpiReportRepository
-                .findByGeneratedDateBetween(start, end)
-                .stream()
-                .map(this::mapToDTO)
-                .collect(Collectors.toList());
-    }
-
-    // ── SOFT DELETE — sets status to ARCHIVED ────────────────────────────────
-    public void deleteReport(Long id) {
-        KPIReport report = kpiReportRepository.findById(id)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "KPI report not found with ID: " + id));
-        report.setStatus("ARCHIVED");
-        kpiReportRepository.save(report);
+        return result;
     }
 
     // ── UPDATE ────────────────────────────────────────────────────────────────
@@ -148,30 +162,60 @@ public class KPIReportService {
                         "KPI report not found with ID: " + id));
 
         report.setScope(dto.getScope());
-
-        // Commented KPI recomputation until repositories are connected
-        // if (dto.getCurrentStart() != null && dto.getCurrentEnd() != null
-        //         && dto.getPreviousStart() != null && dto.getPreviousEnd() != null) {
-        //     Double currentSales  = saleRepository.getSalesInPeriod(dto.getCurrentStart(), dto.getCurrentEnd());
-        //     Double previousSales = saleRepository.getSalesInPeriod(dto.getPreviousStart(), dto.getPreviousEnd());
-        //     // recompute KPIs here...
-        // } else if (dto.getMetrics() != null) {
-        //     report.setMetrics(dto.getMetrics());
-        // }
-
-        // For now, just update metrics manually if provided
         if (dto.getMetrics() != null) {
             report.setMetrics(dto.getMetrics());
         }
 
-        return mapToDTO(kpiReportRepository.save(report));
+        KPIReportResponseDTO result = mapToDTO(kpiReportRepository.save(report));
+        sendAudit("UPDATE | ID: " + id + " | Scope: " + dto.getScope());
+        return result;
     }
 
-    // ── PAGINATION ────────────────────────────────────────────────────────────
+    // ── DELETE ────────────────────────────────────────────────────────────────
+    public void deleteReport(Long id) {
+        KPIReport report = kpiReportRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "KPI report not found with ID: " + id));
+        report.setStatus("ARCHIVED");
+        kpiReportRepository.save(report);
+        sendAudit("ARCHIVE | ID: " + id + " | Scope: " + report.getScope());
+    }
+
+    // ── READ operations ───────────────────────────────────────────────────────
+    public KPIReportResponseDTO getById(Long id) {
+        return mapToDTO(kpiReportRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "KPI report not found with ID: " + id)));
+    }
+
+    public List<KPIReportResponseDTO> getAllReports() {
+        return kpiReportRepository.findAll().stream()
+                .map(this::mapToDTO).collect(Collectors.toList());
+    }
+
+    public KPIReportResponseDTO getLatestByScope(String scope) {
+        KPIReport report = kpiReportRepository
+                .findFirstByScopeOrderByGeneratedDateDesc(scope);
+        if (report == null) throw new ResourceNotFoundException(
+                "No KPI report found for scope: " + scope);
+        return mapToDTO(report);
+    }
+
+    public List<KPIReportResponseDTO> getTrendData(String scope, int lastXDays) {
+        LocalDate startDate = LocalDate.now().minusDays(lastXDays);
+        return kpiReportRepository
+                .findByScopeAndGeneratedDateAfter(scope, startDate)
+                .stream().map(this::mapToDTO).collect(Collectors.toList());
+    }
+
+    public List<KPIReportResponseDTO> getByDateRange(LocalDate start, LocalDate end) {
+        return kpiReportRepository.findByGeneratedDateBetween(start, end)
+                .stream().map(this::mapToDTO).collect(Collectors.toList());
+    }
+
     public Page<KPIReportResponseDTO> getAllPagesWithPagination(int page, int size) {
         Pageable pageable = PageRequest.of(page, size);
-        return kpiReportRepository.findAll(pageable)
-                .map(this::mapToDTO);
+        return kpiReportRepository.findAll(pageable).map(this::mapToDTO);
     }
 
     // ── MAP ENTITY TO DTO ─────────────────────────────────────────────────────
